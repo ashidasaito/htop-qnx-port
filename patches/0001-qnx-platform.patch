@@ -1,0 +1,1149 @@
+diff --git a/Makefile.am b/Makefile.am
+index 115a07e..e54ed11 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -440,6 +440,33 @@ myhtopplatheaders = $(solaris_platform_headers)
+ myhtopplatsources = $(solaris_platform_sources)
+ endif
+ 
++# QNX
++# ---
++
++qnx_platform_headers = \
++	generic/gettime.h \
++	generic/hostname.h \
++	generic/uname.h \
++	qnx/Platform.h \
++	qnx/ProcessField.h \
++	qnx/QNXMachine.h \
++	qnx/QNXProcess.h \
++	qnx/QNXProcessTable.h
++
++qnx_platform_sources = \
++	generic/gettime.c \
++	generic/hostname.c \
++	generic/uname.c \
++	qnx/Platform.c \
++	qnx/QNXMachine.c \
++	qnx/QNXProcess.c \
++	qnx/QNXProcessTable.c
++
++if HTOP_QNX
++myhtopplatheaders = $(qnx_platform_headers)
++myhtopplatsources = $(qnx_platform_sources)
++endif
++
+ # Performance Co-Pilot (PCP)
+ # --------------------------
+ 
+diff --git a/configure.ac b/configure.ac
+index be0bb40..3863897 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -60,6 +60,15 @@ solaris*)
+    my_htop_platform=solaris
+    AC_DEFINE([HTOP_SOLARIS], [], [Building for Solaris.])
+    ;;
++nto*|qnx*)
++   my_htop_platform=qnx
++   AC_DEFINE([HTOP_QNX], [], [Building for QNX.])
++   dnl QNX headers gate POSIX.1-2008 declarations (dirfd, getpwnam, ...)
++   dnl behind _POSIX_C_SOURCE; without it they are implicit.
++   AC_DEFINE([_QNX_SOURCE], [1], [Expose QNX extensions (PATH_MAX, strcasestr, vasprintf).])
++   AC_DEFINE([_POSIX_C_SOURCE], [200809L], [Expose POSIX.1-2008 declarations on QNX.])
++   AC_DEFINE([_XOPEN_SOURCE], [700], [Expose XPG7 declarations on QNX.])
++   ;;
+ *)
+    my_htop_platform=unsupported
+    AC_DEFINE([HTOP_UNSUPPORTED], [], [Building for an unsupported platform.])
+@@ -1804,6 +1813,7 @@ AM_CONDITIONAL([HTOP_NETBSD], [test "$my_htop_platform" = netbsd])
+ AM_CONDITIONAL([HTOP_OPENBSD], [test "$my_htop_platform" = openbsd])
+ AM_CONDITIONAL([HTOP_DARWIN], [test "$my_htop_platform" = darwin])
+ AM_CONDITIONAL([HTOP_SOLARIS], [test "$my_htop_platform" = solaris])
++AM_CONDITIONAL([HTOP_QNX], [test "$my_htop_platform" = qnx])
+ AM_CONDITIONAL([HTOP_PCP], [test "$my_htop_platform" = pcp])
+ AM_CONDITIONAL([HTOP_UNSUPPORTED], [test "$my_htop_platform" = unsupported])
+ 
+diff --git a/qnx/Platform.c b/qnx/Platform.c
+new file mode 100644
+index 0000000..3612b42
+--- /dev/null
++++ b/qnx/Platform.c
+@@ -0,0 +1,213 @@
++/*
++htop - qnx/Platform.c
++Released under the GNU GPLv2+, see the COPYING file
++in the source distribution for its full text.
++*/
++
++#include "config.h" // IWYU pragma: keep
++
++#include "qnx/Platform.h"
++
++#include <limits.h>
++#include <math.h>
++#include <signal.h>
++#include <time.h>
++
++#include "CPUMeter.h"
++#include "DateTimeMeter.h"
++#include "FileDescriptorMeter.h"
++#include "HostnameMeter.h"
++#include "LoadAverageMeter.h"
++#include "Macros.h"
++#include "MemoryMeter.h"
++#include "MemorySwapMeter.h"
++#include "Meter.h"
++#include "SwapMeter.h"
++#include "SysArchMeter.h"
++#include "TasksMeter.h"
++#include "UptimeMeter.h"
++#include "qnx/QNXMachine.h"
++
++
++const ScreenDefaults Platform_defaultScreens[] = {
++   {
++      .name = "Main",
++      .columns = "PID USER PRIORITY NICE M_VIRT M_RESIDENT STATE PERCENT_CPU PERCENT_MEM TIME Command",
++      .sortKey = "PERCENT_CPU",
++   },
++};
++
++const unsigned int Platform_numberOfDefaultScreens = ARRAYSIZE(Platform_defaultScreens);
++
++/* Signal numbers are the QNX values from <signal.h>, which differ
++ * from Linux/FreeBSD (e.g. SIGUSR1 is 16, SIGSTOP is 23). */
++const SignalItem Platform_signals[] = {
++   { .name = " 0 Cancel",    .number = 0 },
++   { .name = " 1 SIGHUP",    .number = SIGHUP },
++   { .name = " 2 SIGINT",    .number = SIGINT },
++   { .name = " 3 SIGQUIT",   .number = SIGQUIT },
++   { .name = " 4 SIGILL",    .number = SIGILL },
++   { .name = " 5 SIGTRAP",   .number = SIGTRAP },
++   { .name = " 6 SIGABRT",   .number = SIGABRT },
++   { .name = " 7 SIGEMT",    .number = SIGEMT },
++   { .name = " 8 SIGFPE",    .number = SIGFPE },
++   { .name = " 9 SIGKILL",   .number = SIGKILL },
++   { .name = "10 SIGBUS",    .number = SIGBUS },
++   { .name = "11 SIGSEGV",   .number = SIGSEGV },
++   { .name = "12 SIGSYS",    .number = SIGSYS },
++   { .name = "13 SIGPIPE",   .number = SIGPIPE },
++   { .name = "14 SIGALRM",   .number = SIGALRM },
++   { .name = "15 SIGTERM",   .number = SIGTERM },
++   { .name = "16 SIGUSR1",   .number = SIGUSR1 },
++   { .name = "17 SIGUSR2",   .number = SIGUSR2 },
++   { .name = "18 SIGCHLD",   .number = SIGCHLD },
++   { .name = "19 SIGPWR",    .number = SIGPWR },
++   { .name = "20 SIGWINCH",  .number = SIGWINCH },
++   { .name = "21 SIGURG",    .number = SIGURG },
++   { .name = "22 SIGIO",     .number = SIGIO },
++   { .name = "23 SIGSTOP",   .number = SIGSTOP },
++   { .name = "24 SIGTSTP",   .number = SIGTSTP },
++   { .name = "25 SIGCONT",   .number = SIGCONT },
++   { .name = "26 SIGTTIN",   .number = SIGTTIN },
++   { .name = "27 SIGTTOU",   .number = SIGTTOU },
++   { .name = "28 SIGVTALRM", .number = SIGVTALRM },
++   { .name = "29 SIGPROF",   .number = SIGPROF },
++   { .name = "30 SIGXCPU",   .number = SIGXCPU },
++   { .name = "31 SIGXFSZ",   .number = SIGXFSZ },
++};
++
++const unsigned int Platform_numberOfSignals = ARRAYSIZE(Platform_signals);
++
++enum {
++   MEMORY_CLASS_USED = 0,
++}; // N.B. the chart will display categories in this order
++
++const MemoryClass Platform_memoryClasses[] = {
++   [MEMORY_CLASS_USED] = { .label = "used", .countsAsUsed = true, .countsAsCache = false, .color = MEMORY_1 },
++};
++
++const unsigned int Platform_numberOfMemoryClasses = ARRAYSIZE(Platform_memoryClasses);
++
++const MeterClass* const Platform_meterTypes[] = {
++   &CPUMeter_class,
++   &ClockMeter_class,
++   &DateMeter_class,
++   &DateTimeMeter_class,
++   &LoadAverageMeter_class,
++   &LoadMeter_class,
++   &MemoryMeter_class,
++   &SwapMeter_class,
++   &MemorySwapMeter_class,
++   &TasksMeter_class,
++   &BatteryMeter_class,
++   &HostnameMeter_class,
++   &SysArchMeter_class,
++   &UptimeMeter_class,
++   &SecondsUptimeMeter_class,
++   &AllCPUsMeter_class,
++   &AllCPUs2Meter_class,
++   &AllCPUs4Meter_class,
++   &AllCPUs8Meter_class,
++   &LeftCPUsMeter_class,
++   &RightCPUsMeter_class,
++   &LeftCPUs2Meter_class,
++   &RightCPUs2Meter_class,
++   &LeftCPUs4Meter_class,
++   &RightCPUs4Meter_class,
++   &LeftCPUs8Meter_class,
++   &RightCPUs8Meter_class,
++   &FileDescriptorMeter_class,
++   &BlankMeter_class,
++   NULL
++};
++
++bool Platform_init(void) {
++   return true;
++}
++
++void Platform_done(void) {
++}
++
++void Platform_setBindings(Htop_Action* keys) {
++   (void) keys;
++}
++
++int Platform_getUptime(void) {
++   struct timespec ts;
++   if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
++      return 0;
++   return (int)ts.tv_sec;
++}
++
++void Platform_getLoadAverage(double* one, double* five, double* fifteen) {
++   /* QNX exposes no load average via procfs/syspage. */
++   *one = 0;
++   *five = 0;
++   *fifteen = 0;
++}
++
++pid_t Platform_getMaxPid(void) {
++   return INT_MAX;
++}
++
++double Platform_setCPUValues(Meter* this, unsigned int cpu) {
++   const QNXMachine* host = (const QNXMachine*)this->host;
++   double* v = this->values;
++
++   /* Only the aggregate busy percentage is available: procfs_info
++    * gives per-process utime/stime, not per-CPU counters, so every
++    * CPU meter shows the same aggregate value. */
++   (void) cpu;
++   v[CPU_METER_NICE] = 0;
++   v[CPU_METER_NORMAL] = CLAMP(host->cpuPercent, 0.0, 100.0);
++   v[CPU_METER_FREQUENCY] = NAN;
++   v[CPU_METER_TEMPERATURE] = NAN;
++   this->curItems = 2;
++
++   return v[CPU_METER_NORMAL];
++}
++
++void Platform_setMemoryValues(Meter* this) {
++   const QNXMachine* host = (const QNXMachine*)this->host;
++
++   this->total = host->super.totalMem;
++   this->values[MEMORY_CLASS_USED] = host->usedMem;
++   this->curItems = 1;
++}
++
++void Platform_setSwapValues(Meter* this) {
++   /* QNX has no swap in the usual configuration. */
++   this->total = 0;
++   this->values[0] = 0;
++   this->curItems = 1;
++}
++
++char* Platform_getProcessEnv(pid_t pid) {
++   (void) pid;
++   return NULL;
++}
++
++FileLocks_ProcessData* Platform_getProcessLocks(pid_t pid) {
++   (void) pid;
++   return NULL;
++}
++
++void Platform_getFileDescriptors(double* used, double* max) {
++   *used = NAN;
++   *max = NAN;
++}
++
++bool Platform_getDiskIO(DiskIOData* data) {
++   (void) data;
++   return false;
++}
++
++bool Platform_getNetworkIO(NetworkIOData* data) {
++   (void) data;
++   return false;
++}
++
++void Platform_getBattery(double* percent, ACPresence* isOnAC) {
++   *percent = NAN;
++   *isOnAC = AC_ERROR;
++}
+diff --git a/qnx/Platform.h b/qnx/Platform.h
+new file mode 100644
+index 0000000..b61667b
+--- /dev/null
++++ b/qnx/Platform.h
+@@ -0,0 +1,138 @@
++#ifndef HEADER_Platform
++#define HEADER_Platform
++/*
++htop - qnx/Platform.h
++Released under the GNU GPLv2+, see the COPYING file
++in the source distribution for its full text.
++*/
++
++#include <stdbool.h>
++#include <sys/types.h>
++
++#include "Action.h"
++#include "BatteryMeter.h"
++#include "CommandLine.h"
++#include "DiskIOMeter.h"
++#include "Hashtable.h"
++#include "MemoryMeter.h"
++#include "NetworkIOMeter.h"
++#include "Process.h"
++#include "ProcessLocksScreen.h"
++#include "SignalsPanel.h"
++#include "generic/gettime.h"
++#include "generic/hostname.h"
++#include "generic/uname.h"
++#include "qnx/QNXProcess.h"
++
++
++extern const ScreenDefaults Platform_defaultScreens[];
++
++extern const unsigned int Platform_numberOfDefaultScreens;
++
++extern const SignalItem Platform_signals[];
++
++extern const unsigned int Platform_numberOfSignals;
++
++extern const MemoryClass Platform_memoryClasses[];
++
++extern const unsigned int Platform_numberOfMemoryClasses;
++
++extern const MeterClass* const Platform_meterTypes[];
++
++bool Platform_init(void);
++
++void Platform_done(void);
++
++void Platform_setBindings(Htop_Action* keys);
++
++int Platform_getUptime(void);
++
++void Platform_getLoadAverage(double* one, double* five, double* fifteen);
++
++pid_t Platform_getMaxPid(void);
++
++double Platform_setCPUValues(Meter* this, unsigned int cpu);
++
++void Platform_setMemoryValues(Meter* this);
++
++void Platform_setSwapValues(Meter* this);
++
++char* Platform_getProcessEnv(pid_t pid);
++
++FileLocks_ProcessData* Platform_getProcessLocks(pid_t pid);
++
++void Platform_getFileDescriptors(double* used, double* max);
++
++bool Platform_getDiskIO(DiskIOData* data);
++
++bool Platform_getNetworkIO(NetworkIOData* data);
++
++void Platform_getBattery(double* percent, ACPresence* isOnAC);
++
++static inline void Platform_getHostname(char* buffer, size_t size) {
++   Generic_hostname(buffer, size);
++}
++
++static inline const char* Platform_getRelease(void) {
++   return Generic_uname();
++}
++
++static inline const char* Platform_getFailedState(void) {
++   return NULL;
++}
++
++#define PLATFORM_LONG_OPTIONS
++
++static inline void Platform_longOptionsUsage(ATTR_UNUSED const char* name) { }
++
++static inline CommandLineStatus Platform_getLongOption(ATTR_UNUSED int opt, ATTR_UNUSED int argc, ATTR_UNUSED char** argv) {
++   return STATUS_ERROR_EXIT;
++}
++
++static inline void Platform_gettime_realtime(struct timespec* tv, uint64_t* msec) {
++   Generic_gettime_realtime(tv, msec);
++}
++
++static inline void Platform_gettime_monotonic(uint64_t* msec) {
++   Generic_gettime_monotonic(msec);
++}
++
++static inline Hashtable* Platform_dynamicMeters(void) {
++   return NULL;
++}
++
++static inline void Platform_dynamicMetersDone(ATTR_UNUSED Hashtable* table) { }
++
++static inline void Platform_dynamicMeterInit(ATTR_UNUSED Meter* meter) { }
++
++static inline void Platform_dynamicMeterUpdateValues(ATTR_UNUSED Meter* meter) { }
++
++static inline void Platform_dynamicMeterDisplay(ATTR_UNUSED const Meter* meter, ATTR_UNUSED RichString* out) { }
++
++static inline Hashtable* Platform_dynamicColumns(void) {
++   return NULL;
++}
++
++static inline void Platform_dynamicColumnsDone(ATTR_UNUSED Hashtable* table) { }
++
++static inline const char* Platform_dynamicColumnName(ATTR_UNUSED unsigned int key) {
++   return NULL;
++}
++
++static inline bool Platform_dynamicColumnWriteField(ATTR_UNUSED const Process* proc, ATTR_UNUSED RichString* str, ATTR_UNUSED unsigned int key) {
++   return false;
++}
++
++static inline Hashtable* Platform_dynamicScreens(void) {
++   return NULL;
++}
++
++static inline void Platform_defaultDynamicScreens(ATTR_UNUSED Settings* settings) { }
++
++static inline void Platform_addDynamicScreen(ATTR_UNUSED ScreenSettings* ss) { }
++
++static inline void Platform_addDynamicScreenAvailableColumns(ATTR_UNUSED Panel* availableColumns, ATTR_UNUSED const char* screen) { }
++
++static inline void Platform_dynamicScreensDone(ATTR_UNUSED Hashtable* screens) { }
++
++#endif
+diff --git a/qnx/ProcessField.h b/qnx/ProcessField.h
+new file mode 100644
+index 0000000..d3fff85
+--- /dev/null
++++ b/qnx/ProcessField.h
+@@ -0,0 +1,15 @@
++#ifndef HEADER_QNXProcessField
++#define HEADER_QNXProcessField
++/*
++htop - qnx/ProcessField.h
++(C) 2020 htop dev team
++Released under the GNU GPLv2+, see the COPYING file
++in the source distribution for its full text.
++*/
++
++
++#define PLATFORM_PROCESS_FIELDS  \
++   // End of list
++
++
++#endif /* HEADER_QNXProcessField */
+diff --git a/qnx/QNXMachine.c b/qnx/QNXMachine.c
+new file mode 100644
+index 0000000..d161e81
+--- /dev/null
++++ b/qnx/QNXMachine.c
+@@ -0,0 +1,133 @@
++/*
++htop - qnx/QNXMachine.c
++Released under the GNU GPLv2+, see the COPYING file
++in the source distribution for its full text.
++*/
++
++#include "config.h" // IWYU pragma: keep
++
++#include "qnx/QNXMachine.h"
++
++#include <ctype.h>
++#include <devctl.h>
++#include <dirent.h>
++#include <fcntl.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include <sys/procfs.h>
++#include <sys/syspage.h>
++
++#include "Machine.h"
++#include "XUtils.h"
++
++
++Machine* Machine_new(UsersTable* usersTable, uid_t userId) {
++   QNXMachine* this = xCalloc(1, sizeof(QNXMachine));
++   Machine* super = &this->super;
++
++   Machine_init(super, usersTable, userId);
++
++   super->existingCPUs = _syspage_ptr->num_cpu ? _syspage_ptr->num_cpu : 1;
++   super->activeCPUs = super->existingCPUs;
++
++   return super;
++}
++
++void Machine_delete(Machine* super) {
++   QNXMachine* this = (QNXMachine*)super;
++   Machine_done(super);
++   free(this);
++}
++
++bool Machine_isCPUonline(const Machine* host, unsigned int id) {
++   assert(id < host->existingCPUs);
++   (void) host; (void) id;
++   return true;
++}
++
++int Machine_getCPUPhysicalCoreID(const Machine* host, unsigned int id) {
++   assert(id < host->existingCPUs);
++   (void) host;
++   return (int)id;
++}
++
++int Machine_getCPUThreadIndex(const Machine* host, unsigned int id) {
++   assert(id < host->existingCPUs);
++   (void) host; (void) id;
++   return 0;
++}
++
++static uint64_t QNXMachine_monotonicNs(void) {
++   struct timespec ts;
++   if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
++      return 0;
++   return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
++}
++
++/* Total RAM from the syspage asinfo array: sum the "ram" regions. */
++static memory_t QNXMachine_totalMemKiB(void) {
++   const struct strings_entry* strings = SYSPAGE_ENTRY(strings);
++   unsigned int count = SYSPAGE_ELEMENT_SIZE(asinfo) ?
++      SYSPAGE_ENTRY_SIZE(asinfo) / SYSPAGE_ELEMENT_SIZE(asinfo) : 0;
++   uint64_t total = 0;
++
++   for (unsigned int i = 0; i < count; i++) {
++      const struct asinfo_entry* as = SYSPAGE_ARRAY_IDX(asinfo, i);
++      const char* name = strings->data + as->name;
++      if (String_eq(name, "ram") && as->end >= as->start)
++         total += as->end - as->start + 1;
++   }
++
++   return (memory_t)(total / 1024);
++}
++
++void Machine_scan(Machine* super) {
++   QNXMachine* this = (QNXMachine*)super;
++
++   super->existingCPUs = _syspage_ptr->num_cpu ? _syspage_ptr->num_cpu : 1;
++   super->activeCPUs = super->existingCPUs;
++   super->totalMem = QNXMachine_totalMemKiB();
++   super->totalSwap = 0;
++   super->usedSwap = 0;
++   super->cachedSwap = 0;
++
++   /* Aggregate used memory and CPU time by walking /proc, the same
++    * source QNXProcessTable uses per process. */
++   uint64_t usedBytes = 0;
++   uint64_t cpuTimeNs = 0;
++   DIR* dir = opendir("/proc");
++   if (dir) {
++      struct dirent* ent;
++      while ((ent = readdir(dir)) != NULL) {
++         if (!isdigit((unsigned char)ent->d_name[0]))
++            continue;
++         char path[64];
++         xSnprintf(path, sizeof(path), "/proc/%s/as", ent->d_name);
++         int fd = open(path, O_RDONLY);
++         if (fd < 0)
++            continue;
++         procfs_info info;
++         if (devctl(fd, DCMD_PROC_INFO, &info, sizeof(info), NULL) == 0) {
++            usedBytes += info.private_mem;
++            cpuTimeNs += info.utime + info.stime;
++         }
++         close(fd);
++      }
++      closedir(dir);
++   }
++   this->usedMem = (memory_t)(usedBytes / 1024);
++
++   uint64_t nowNs = QNXMachine_monotonicNs();
++   if (this->lastScanMonoNs && nowNs > this->lastScanMonoNs &&
++       cpuTimeNs >= this->lastCpuTimeNs && super->activeCPUs) {
++      double busy = (double)(cpuTimeNs - this->lastCpuTimeNs) /
++                    ((double)(nowNs - this->lastScanMonoNs) * super->activeCPUs);
++      this->cpuPercent = busy * 100.0;
++   }
++   this->lastCpuTimeNs = cpuTimeNs;
++   this->lastScanMonoNs = nowNs;
++}
+diff --git a/qnx/QNXMachine.h b/qnx/QNXMachine.h
+new file mode 100644
+index 0000000..5683509
+--- /dev/null
++++ b/qnx/QNXMachine.h
+@@ -0,0 +1,22 @@
++#ifndef HEADER_QNXMachine
++#define HEADER_QNXMachine
++/*
++htop - qnx/QNXMachine.h
++Released under the GNU GPLv2+, see the COPYING file
++in the source distribution for its full text.
++*/
++
++#include <stdint.h>
++
++#include "Machine.h"
++
++
++typedef struct QNXMachine_ {
++   Machine super;
++   memory_t usedMem;          /* sum of procfs_info.private_mem, in KiB */
++   double cpuPercent;         /* aggregate busy % across all CPUs */
++   uint64_t lastCpuTimeNs;    /* sum of utime+stime over all processes */
++   uint64_t lastScanMonoNs;
++} QNXMachine;
++
++#endif
+diff --git a/qnx/QNXProcess.c b/qnx/QNXProcess.c
+new file mode 100644
+index 0000000..690e28e
+--- /dev/null
++++ b/qnx/QNXProcess.c
+@@ -0,0 +1,112 @@
++/*
++htop - QNXProcess.c
++(C) 2015 Hisham H. Muhammad
++Released under the GNU GPLv2+, see the COPYING file
++in the source distribution for its full text.
++*/
++
++#include "config.h" // IWYU pragma: keep
++
++#include "qnx/QNXProcess.h"
++
++#include <stdlib.h>
++
++#include "CRT.h"
++#include "Process.h"
++
++
++const ProcessFieldData Process_fields[LAST_PROCESSFIELD] = {
++   [0] = { .name = "", .title = NULL, .description = NULL, .flags = 0, },
++   [PID] = { .name = "PID", .title = "PID", .description = "Process/thread ID", .flags = 0, .pidColumn = true, },
++   [COMM] = { .name = "Command", .title = "Command ", .description = "Command line (insert as last column only)", .flags = 0, },
++   [STATE] = { .name = "STATE", .title = "S ", .description = "Process state (S sleeping, R running, D disk, Z zombie, T traced, W paging)", .flags = 0, },
++   [PPID] = { .name = "PPID", .title = "PPID", .description = "Parent process ID", .flags = 0, .pidColumn = true, },
++   [PGRP] = { .name = "PGRP", .title = "PGRP", .description = "Process group ID", .flags = 0, .pidColumn = true, },
++   [SESSION] = { .name = "SESSION", .title = "SID", .description = "Process's session ID", .flags = 0, .pidColumn = true, },
++   [TTY] = { .name = "TTY", .title = "TTY      ", .description = "Controlling terminal", .flags = 0, },
++   [TPGID] = { .name = "TPGID", .title = "TPGID", .description = "Process ID of the fg process group of the controlling terminal", .flags = 0, .pidColumn = true, },
++   [MINFLT] = { .name = "MINFLT", .title = "     MINFLT ", .description = "Number of minor faults which have not required loading a memory page from disk", .flags = 0, .defaultSortDesc = true,},
++   [MAJFLT] = { .name = "MAJFLT", .title = "     MAJFLT ", .description = "Number of major faults which have required loading a memory page from disk", .flags = 0, .defaultSortDesc = true, },
++   [PRIORITY] = { .name = "PRIORITY", .title = "PRI ", .description = "Kernel's internal priority for the process", .flags = 0, },
++   [NICE] = { .name = "NICE", .title = " NI ", .description = "Nice value (the higher the value, the more it lets other processes take priority)", .flags = 0, },
++   [STARTTIME] = { .name = "STARTTIME", .title = "START ", .description = "Time the process was started", .flags = 0, },
++   [ELAPSED] = { .name = "ELAPSED", .title = "ELAPSED  ", .description = "Time since the process was started", .flags = 0, },
++   [PROCESSOR] = { .name = "PROCESSOR", .title = "CPU ", .description = "Id of the CPU the process last executed on", .flags = 0, },
++   [M_VIRT] = { .name = "M_VIRT", .title = " VIRT ", .description = "Total program size in virtual memory", .flags = 0, .defaultSortDesc = true, },
++   [M_RESIDENT] = { .name = "M_RESIDENT", .title = "  RES ", .description = "Resident set size, size of the text and data sections, plus stack usage", .flags = 0, .defaultSortDesc = true, },
++   [ST_UID] = { .name = "ST_UID", .title = "UID", .description = "User ID of the process owner", .flags = 0, },
++   [PERCENT_CPU] = { .name = "PERCENT_CPU", .title = " CPU%", .description = "Percentage of the CPU time the process used in the last sampling", .flags = 0, .defaultSortDesc = true, .autoWidth = true, .autoTitleRightAlign = true, },
++   [PERCENT_NORM_CPU] = { .name = "PERCENT_NORM_CPU", .title = "NCPU%", .description = "Normalized percentage of the CPU time the process used in the last sampling (normalized by cpu count)", .flags = 0, .defaultSortDesc = true, .autoWidth = true, },
++   [PERCENT_MEM] = { .name = "PERCENT_MEM", .title = "MEM% ", .description = "Percentage of the memory the process is using, based on resident memory size", .flags = 0, .defaultSortDesc = true, },
++   [USER] = { .name = "USER", .title = "USER       ", .description = "Username of the process owner (or user ID if name cannot be determined)", .flags = 0, },
++   [TIME] = { .name = "TIME", .title = "  TIME+  ", .description = "Total time the process has spent in user and system time", .flags = 0, .defaultSortDesc = true, },
++   [NLWP] = { .name = "NLWP", .title = "NLWP ", .description = "Number of threads in the process", .flags = 0, },
++   [TGID] = { .name = "TGID", .title = "TGID", .description = "Thread group ID (i.e. process ID)", .flags = 0, .pidColumn = true, },
++};
++
++Process* QNXProcess_new(const Machine* host) {
++   Process* this = xCalloc(1, sizeof(QNXProcess));
++   Object_setClass(this, Class(QNXProcess));
++   Process_init(this, host);
++   return this;
++}
++
++void Process_delete(Object* cast) {
++   Process* super = (Process*) cast;
++   Process_done(super);
++   // free platform-specific fields here
++   free(cast);
++}
++
++static void QNXProcess_rowWriteField(const Row* super, RichString* str, ProcessField field) {
++   const QNXProcess* up = (const QNXProcess*) super;
++
++   bool coloring = super->host->settings->highlightMegabytes;
++   char buffer[256]; buffer[255] = '\0';
++   int attr = CRT_colors[DEFAULT_COLOR];
++   size_t n = sizeof(buffer) - 1;
++
++   (void) coloring;
++   (void) n;
++
++   switch (field) {
++   /* Add platform specific fields */
++   default:
++      Process_writeField(&up->super, str, field);
++      return;
++   }
++
++   RichString_appendWide(str, attr, buffer);
++}
++
++static int QNXProcess_compareByKey(const Process* v1, const Process* v2, ProcessField key) {
++   const QNXProcess* p1 = (const QNXProcess*)v1;
++   const QNXProcess* p2 = (const QNXProcess*)v2;
++
++   (void) p1;
++   (void) p2;
++
++   switch (key) {
++   /* Add platform specific fields */
++   default:
++      return Process_compareByKey_Base(v1, v2, key);
++   }
++}
++
++const ProcessClass QNXProcess_class = {
++   .super = {
++      .super = {
++         .extends = Class(Process),
++         .display = Row_display,
++         .delete = Process_delete,
++         .compare = Process_compare
++      },
++      .isHighlighted = Process_rowIsHighlighted,
++      .isVisible = Process_rowIsVisible,
++      .matchesFilter = Process_rowMatchesFilter,
++      .compareByParent = Process_compareByParent,
++      .sortKeyString = Process_rowGetSortKey,
++      .writeField = QNXProcess_rowWriteField
++   },
++   .compareByKey = QNXProcess_compareByKey
++};
+diff --git a/qnx/QNXProcess.h b/qnx/QNXProcess.h
+new file mode 100644
+index 0000000..e0b91bf
+--- /dev/null
++++ b/qnx/QNXProcess.h
+@@ -0,0 +1,32 @@
++#ifndef HEADER_QNXProcess
++#define HEADER_QNXProcess
++/*
++htop - QNXProcess.h
++(C) 2015 Hisham H. Muhammad
++Released under the GNU GPLv2+, see the COPYING file
++in the source distribution for its full text.
++*/
++
++#include <stdint.h>
++
++#include "Machine.h"
++#include "Process.h"
++
++
++typedef struct QNXProcess_ {
++   Process super;
++
++   uint64_t lastCpuTimeNs; /* utime+stime at previous scan */
++   uint64_t lastScanMonoNs;
++} QNXProcess;
++
++
++extern const ProcessFieldData Process_fields[LAST_PROCESSFIELD];
++
++Process* QNXProcess_new(const Machine* host);
++
++void Process_delete(Object* cast);
++
++extern const ProcessClass QNXProcess_class;
++
++#endif
+diff --git a/qnx/QNXProcessTable.c b/qnx/QNXProcessTable.c
+new file mode 100644
+index 0000000..9db253d
+--- /dev/null
++++ b/qnx/QNXProcessTable.c
+@@ -0,0 +1,259 @@
++/*
++htop - qnx/QNXProcessTable.c
++Released under the GNU GPLv2+, see the COPYING file
++in the source distribution for its full text.
++*/
++
++#include "config.h" // IWYU pragma: keep
++
++#include "qnx/QNXProcessTable.h"
++
++#include <ctype.h>
++#include <devctl.h>
++#include <dirent.h>
++#include <fcntl.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include <sys/procfs.h>
++#include <sys/states.h>
++
++#include "Process.h"
++#include "ProcessTable.h"
++#include "Settings.h"
++#include "UsersTable.h"
++#include "XUtils.h"
++#include "qnx/QNXProcess.h"
++
++
++ProcessTable* ProcessTable_new(Machine* host, Hashtable* pidMatchList) {
++   QNXProcessTable* this = xCalloc(1, sizeof(QNXProcessTable));
++   Object_setClass(this, Class(ProcessTable));
++
++   ProcessTable* super = &this->super;
++   ProcessTable_init(super, Class(QNXProcess), host, pidMatchList);
++
++   return super;
++}
++
++void ProcessTable_delete(Object* cast) {
++   QNXProcessTable* this = (QNXProcessTable*)cast;
++   ProcessTable_done(&this->super);
++   free(this);
++}
++
++static uint64_t QNXProcessTable_monotonicNs(void) {
++   struct timespec ts;
++   if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
++      return 0;
++   return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
++}
++
++static const char* QNXProcessTable_basename(const char* path) {
++   const char* slash = strrchr(path, '/');
++   return slash ? slash + 1 : path;
++}
++
++/* Read /proc/<pid>/cmdline (NUL-separated) into a space-joined string.
++ * Returns NULL when the file is absent or empty (kernel processes). */
++static char* QNXProcessTable_readCmdline(pid_t pid) {
++   char path[64];
++   xSnprintf(path, sizeof(path), "/proc/%d/cmdline", (int)pid);
++   int fd = open(path, O_RDONLY);
++   if (fd < 0)
++      return NULL;
++
++   static char buffer[4096];
++   ssize_t n = read(fd, buffer, sizeof(buffer) - 1);
++   close(fd);
++   if (n <= 0)
++      return NULL;
++
++   buffer[n] = '\0';
++   for (ssize_t i = 0; i < n; i++) {
++      if (buffer[i] == '\0')
++         buffer[i] = ' ';
++   }
++   while (n > 0 && buffer[n - 1] == ' ')
++      buffer[--n] = '\0';
++
++   return n > 0 ? buffer : NULL;
++}
++
++/* Executable path via DCMD_PROC_MAPDEBUG_BASE (flexible path member). */
++static const char* QNXProcessTable_readExe(int fd) {
++   static struct {
++      uint64_t vaddr;
++      char path[1024];
++   } debug;
++   debug.vaddr = 0;
++   debug.path[0] = '\0';
++   if (devctl(fd, DCMD_PROC_MAPDEBUG_BASE, &debug, sizeof(debug), NULL) != 0)
++      return NULL;
++   debug.path[sizeof(debug.path) - 1] = '\0';
++   return debug.path[0] ? debug.path : NULL;
++}
++
++/* Virtual size: sum of DCMD_PROC_MAPINFO region sizes. The devctl
++ * first reports the region count in the info return value. */
++static uint64_t QNXProcessTable_virtualBytes(int fd) {
++   int count = 0;
++   if (devctl(fd, DCMD_PROC_MAPINFO, NULL, 0, &count) != 0 || count <= 0)
++      return 0;
++
++   procfs_mapinfo* maps = xMalloc((size_t)count * sizeof(procfs_mapinfo));
++   int got = count;
++   uint64_t total = 0;
++   if (devctl(fd, DCMD_PROC_MAPINFO, maps, (size_t)count * sizeof(procfs_mapinfo), &got) == 0) {
++      if (got > count)
++         got = count;
++      for (int i = 0; i < got; i++)
++         total += maps[i].size;
++   }
++   free(maps);
++   return total;
++}
++
++static ProcessState QNXProcessTable_state(unsigned int state) {
++   switch (state) {
++   case STATE_RUNNING: return RUNNING;
++   case STATE_READY:   return RUNNABLE;
++   case STATE_STOPPED: return STOPPED;
++   case STATE_DEAD:    return ZOMBIE;
++   default:            return WAITING; /* blocked on IPC, mutex, ... */
++   }
++}
++
++void ProcessTable_goThroughEntries(ProcessTable* super) {
++   const Machine* host = super->super.host;
++   uint64_t nowNs = QNXProcessTable_monotonicNs();
++
++   DIR* dir = opendir("/proc");
++   if (!dir)
++      return;
++
++   struct dirent* ent;
++   while ((ent = readdir(dir)) != NULL) {
++      if (!isdigit((unsigned char)ent->d_name[0]))
++         continue;
++      pid_t pid = (pid_t)strtol(ent->d_name, NULL, 10);
++      if (pid <= 0)
++         continue;
++
++      char path[64];
++      xSnprintf(path, sizeof(path), "/proc/%d/as", (int)pid);
++      int fd = open(path, O_RDONLY);
++      if (fd < 0)
++         continue;
++
++      procfs_info info;
++      if (devctl(fd, DCMD_PROC_INFO, &info, sizeof(info), NULL) != 0) {
++         close(fd);
++         continue;
++      }
++      /* DCMD_PROC_STATUS reports the debugger's current thread, which is
++       * unset here and returns state 0 (STATE_DEAD) for every process.
++       * DCMD_PROC_TIDSTATUS with tid 1 reports the main thread. */
++      procfs_status status;
++      memset(&status, 0, sizeof(status));
++      status.tid = 1;
++      bool haveStatus = devctl(fd, DCMD_PROC_TIDSTATUS, &status, sizeof(status), NULL) == 0;
++      const char* exe = QNXProcessTable_readExe(fd);
++      uint64_t virtBytes = QNXProcessTable_virtualBytes(fd);
++      close(fd);
++
++      bool preExisting = true;
++      Process* proc = ProcessTable_getProcess(super, pid, &preExisting, QNXProcess_new);
++      QNXProcess* qproc = (QNXProcess*)proc;
++
++      Process_setPid(proc, pid);
++      Process_setParent(proc, info.parent);
++      Process_setThreadGroup(proc, pid);
++      proc->pgrp = info.pgrp;
++      proc->session = info.sid;
++      proc->tpgid = 0;
++      proc->tty_nr = 0;
++      proc->tty_name = NULL;
++      proc->isKernelThread = false;
++      proc->isUserlandThread = false;
++      proc->super.show = true;
++      proc->super.updated = true;
++
++      proc->st_uid = info.uid;
++      proc->user = UsersTable_getRef(host->usersTable, proc->st_uid);
++      proc->nlwp = info.num_threads;
++      proc->priority = haveStatus ? status.priority : info.priority;
++      proc->nice = PROCESS_NICE_UNKNOWN;
++      proc->processor = haveStatus ? status.last_cpu : 0;
++      proc->scheduling_policy = haveStatus ? status.policy : 0;
++      proc->state = haveStatus ? QNXProcessTable_state(status.state) : WAITING;
++      super->totalTasks++;
++      if (proc->state == RUNNING || proc->state == RUNNABLE)
++         super->runningTasks++;
++
++      uint64_t cpuTimeNs = info.utime + info.stime;
++      proc->time = cpuTimeNs / 10000000ULL; /* centiseconds */
++      if (preExisting && qproc->lastScanMonoNs && nowNs > qproc->lastScanMonoNs &&
++          cpuTimeNs >= qproc->lastCpuTimeNs) {
++         proc->percent_cpu = (float)((double)(cpuTimeNs - qproc->lastCpuTimeNs) /
++                                     (double)(nowNs - qproc->lastScanMonoNs) * 100.0);
++      } else {
++         proc->percent_cpu = 0;
++      }
++      qproc->lastCpuTimeNs = cpuTimeNs;
++      qproc->lastScanMonoNs = nowNs;
++      Process_updateCPUFieldWidths(proc->percent_cpu);
++
++      /* private_mem is the MAP_PRIVATE footprint; QNX procfs has no
++       * direct RSS, so it is the closest resident-size analogue. */
++      proc->m_resident = (long)(info.private_mem / 1024);
++      proc->m_virt = virtBytes ? (long)(virtBytes / 1024) : proc->m_resident;
++      proc->percent_mem = host->totalMem ?
++         (float)((double)proc->m_resident / (double)host->totalMem * 100.0) : 0;
++      proc->minflt = 0;
++      proc->majflt = 0;
++
++      /* start_time is nanoseconds; treat values that cannot be an
++       * epoch time as nanoseconds since boot. */
++      uint64_t startSec = info.start_time / 1000000000ULL;
++      struct timespec mono, real;
++      clock_gettime(CLOCK_MONOTONIC, &mono);
++      clock_gettime(CLOCK_REALTIME, &real);
++      uint64_t bootEpoch = (uint64_t)real.tv_sec - (uint64_t)mono.tv_sec;
++      proc->starttime_ctime = (time_t)(startSec > bootEpoch ? startSec : bootEpoch + startSec);
++      Process_fillStarttimeBuffer(proc);
++
++      char* cmdline = QNXProcessTable_readCmdline(pid);
++      const char* comm = exe ? QNXProcessTable_basename(exe) : NULL;
++      if (!comm && cmdline) {
++         static char first[256];
++         xSnprintf(first, sizeof(first), "%s", cmdline);
++         char* space = strchr(first, ' ');
++         if (space)
++            *space = '\0';
++         comm = QNXProcessTable_basename(first);
++      }
++      if (!comm || !comm[0])
++         comm = "unknown";
++
++      Process_updateComm(proc, comm);
++      Process_updateExe(proc, exe);
++      if (cmdline) {
++         const char* base = QNXProcessTable_basename(cmdline);
++         size_t baseStart = (size_t)(base - cmdline);
++         const char* baseEnd = strchr(base, ' ');
++         Process_updateCmdline(proc, cmdline, baseStart,
++                               baseEnd ? (size_t)(baseEnd - cmdline) : strlen(cmdline));
++      } else {
++         Process_updateCmdline(proc, comm, 0, strlen(comm));
++      }
++
++      if (!preExisting)
++         ProcessTable_add(super, proc);
++   }
++
++   closedir(dir);
++}
+diff --git a/qnx/QNXProcessTable.h b/qnx/QNXProcessTable.h
+new file mode 100644
+index 0000000..3a5299f
+--- /dev/null
++++ b/qnx/QNXProcessTable.h
+@@ -0,0 +1,16 @@
++#ifndef HEADER_QNXProcessTable
++#define HEADER_QNXProcessTable
++/*
++htop - qnx/QNXProcessTable.h
++Released under the GNU GPLv2+, see the COPYING file
++in the source distribution for its full text.
++*/
++
++#include "ProcessTable.h"
++
++
++typedef struct QNXProcessTable_ {
++   ProcessTable super;
++} QNXProcessTable;
++
++#endif
+diff --git a/qnx/build-qnx.sh b/qnx/build-qnx.sh
+new file mode 100644
+index 0000000..c8b6a6b
+--- /dev/null
++++ b/qnx/build-qnx.sh
+@@ -0,0 +1,83 @@
++#!/bin/sh
++# Cross-compile htop for QNX 8.0 x86_64 with the SDP's raw GCC.
++# Used because autotools is not always available on the build host;
++# the autotools route (configure.ac "nto*|qnx*" case + Makefile.am
++# HTOP_QNX conditional) selects the same qnx/ sources.
++#
++# Usage:
++#   QNX_HOST=~/workspace/qnx800/host/linux/x86_64 \
++#   QNX_TARGET=~/workspace/qnx800/target/qnx \
++#   sh qnx/build-qnx.sh
++set -eu
++
++: "${QNX_HOST:?set QNX_HOST to the SDP host dir}"
++: "${QNX_TARGET:?set QNX_TARGET to the SDP target/qnx dir}"
++export QNX_HOST QNX_TARGET
++
++CC="${CC:-$QNX_HOST/usr/bin/x86_64-pc-nto-qnx8.0.0-gcc}"
++BUILD_DIR="${BUILD_DIR:-build-qnx}"
++mkdir -p "$BUILD_DIR"
++
++# config.h equivalent to what ./configure --host=x86_64-pc-nto-qnx8.0.0
++# --disable-affinity --disable-capabilities --disable-delayacct
++# --disable-sensors --without-libunwind CURSES_LIBS=-lncursesw
++# would generate on QNX 8.0 (probed against the SDP headers/libs:
++# curses.h + term.h present, getmouse/set_escdelay/wadd_wchnstr in
++# libncursesw, strnlen and sched_{get,set}scheduler declared).
++cat > "$BUILD_DIR/config.h" <<'EOF'
++#define HTOP_QNX 1
++#define _QNX_SOURCE 1
++#define _POSIX_C_SOURCE 200809L
++#define CONFIGDIR "/.config"
++#define _XOPEN_SOURCE 700
++#define PACKAGE "htop"
++#define _XOPEN_SOURCE_EXTENDED 1
++#define HAVE_CURSES_H 1
++#define HAVE_TERM_H 1
++#define HAVE_LIBNCURSESW 1
++#define HAVE_GETMOUSE 1
++#define HAVE_SET_ESCDELAY 1
++#define HAVE_CLOCK_GETTIME 1
++#define HAVE_STRNLEN 1
++#define HAVE_SCHED_GETSCHEDULER 1
++#define HAVE_SCHED_SETSCHEDULER 1
++#define HAVE_SYS_UTSNAME_H 1
++#define HAVE_ATTR_NONNULL 1
++#define HAVE_ATTR_RETNONNULL 1
++#define HAVE_ATTR_ALLOC_SIZE 1
++#define HAVE_ATTR_ACCESS 1
++#define HAVE_BUILTIN_CTZ 1
++#define PACKAGE_NAME "htop"
++#define PACKAGE_TARNAME "htop"
++#define PACKAGE_VERSION "3.6.0-dev"
++#define PACKAGE_STRING "htop 3.6.0-dev"
++#define PACKAGE_BUGREPORT "htop@groups.io"
++#define PACKAGE_URL "https://htop.dev/"
++#define VERSION "3.6.0-dev"
++#define COPYRIGHT "(C) 2004-2019 Hisham Muhammad. (C) 2020-2026 htop dev team."
++EOF
++
++SOURCES="htop.c Action.c Affinity.c AffinityPanel.c AvailableColumnsPanel.c
++AvailableMetersPanel.c BatteryMeter.c CategoriesPanel.c ColorsPanel.c
++ColumnsPanel.c CommandLine.c CommandScreen.c CPUMeter.c CRT.c
++DateTimeMeter.c DiskIOMeter.c DisplayOptionsPanel.c DynamicColumn.c
++DynamicMeter.c DynamicScreen.c EnvScreen.c FileDescriptorMeter.c
++FunctionBar.c Hashtable.c Header.c HeaderOptionsPanel.c History.c HostnameMeter.c IncSet.c
++InfoScreen.c LineEditor.c ListItem.c LoadAverageMeter.c Machine.c
++MainPanel.c MemoryMeter.c MemorySwapMeter.c Meter.c MetersPanel.c
++NetworkIOMeter.c Object.c OpenFilesScreen.c OptionItem.c Panel.c
++Process.c ProcessLocksScreen.c ProcessTable.c Row.c RichString.c
++Scheduling.c ScreenManager.c ScreenTabsPanel.c ScreensPanel.c Settings.c
++SignalsPanel.c SwapMeter.c SysArchMeter.c Table.c TasksMeter.c
++TraceScreen.c UptimeMeter.c UsersTable.c Vector.c XUtils.c
++generic/gettime.c generic/hostname.c generic/uname.c
++qnx/Platform.c qnx/QNXMachine.c qnx/QNXProcess.c qnx/QNXProcessTable.c"
++
++# shellcheck disable=SC2086
++"$CC" -std=c99 -pedantic -O2 -DNDEBUG \
++   -DSYSCONFDIR='"/usr/pkg/etc"' \
++   -I"$BUILD_DIR" -I. -Iqnx \
++   $SOURCES \
++   -o "$BUILD_DIR/htop" -lncursesw -lm
++
++echo "built $BUILD_DIR/htop"

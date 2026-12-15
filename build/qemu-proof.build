@@ -1,0 +1,70 @@
+# Minimal QNX 8.0 x86_64 IFS for QEMU serial-console proof.
+# Adapted from the official QNX 8.0 "Minimal configuration" buildfile
+# with two changes for QEMU:
+#   1. bios -> multiboot, so QEMU loads the IFS directly with -kernel.
+#   2. startup-x86 gets -D8250..115200 so startup/kernel debug output
+#      goes to the QEMU 8250 UART (the -serial stdio device).
+# @HTOP_BIN@ and @QNX_TARGET@ are substituted by run-qemu.sh; no machine
+# paths are committed. Every other file named below ships in the SDP
+# target (bin/, sbin/, lib/, usr/lib/, boot/sys/).
+
+[virtual=x86_64,multiboot +compress] boot = {
+    startup-x86 -v -D8250..115200
+    PATH=/proc/boot:/bin
+    LD_LIBRARY_PATH=/proc/boot
+    procnto-smp-instr -v
+}
+
+[+script] startup-script = {
+    display_msg "QNX-PROOF: procnto up, starting serial driver"
+    SYSNAME=nto
+    TERM=qansi
+    HOME=/tmp
+    HTOPRC=/dev/null
+    PATH=/proc/boot:/bin
+    LD_LIBRARY_PATH=/proc/boot
+    /proc/boot/pipe
+    /proc/boot/devc-ser8250 -e -F -b115200 3f8,4 &
+    waitfor /dev/ser1 4
+    reopen /dev/ser1
+    display_msg "QNX-PROOF: serial console on /dev/ser1"
+    /proc/boot/pidin info
+    /proc/boot/pidin
+    /proc/boot/htop --version
+    display_msg "QNX-PROOF: run htop interactively from ksh for live process list"
+    display_msg "QNX-PROOF: dropping to ksh on serial console"
+    [+session] /proc/boot/ksh &
+}
+
+[type=link] /tmp=/dev/shmem
+[type=link] /bin/sh=/proc/boot/ksh
+[type=link] /dev/console=/dev/ser1
+
+# Runtime linker at the interpreter path every QNX ELF requests, plus
+# the NEEDED libraries of the included binaries.
+[perms=+x] ldqnx-64.so.2
+[type=link] /usr/lib/ldqnx-64.so.2=/proc/boot/ldqnx-64.so.2
+[type=link] /usr/lib/ldqnx-64.so=/proc/boot/ldqnx-64.so.2
+[perms=+x] libc.so.6
+[perms=+x] libgcc_s.so.1
+[perms=+x] libsecpol.so.1
+
+# Shell, process listing, serial driver, pipe server (ksh pipelines)
+# Explicit +x: SDP trees extracted from Windows zips can lose exec bits,
+# and procnto then refuses to start IFS programs with EACCES (13).
+[perms=+x] ksh
+[perms=+x] pidin
+[perms=+x] devc-ser8250
+[perms=+x] pipe
+[perms=+x] clear
+
+# htop QNX port (NEEDED libncursesw.so.1, libm.so.3, libc.so.6;
+# libncursesw itself needs libregex.so.1) + terminfo
+[perms=+x] libncursesw.so.1
+[perms=+x] libm.so.3
+[perms=+x] libregex.so.1
+xterm-terminfo=@QNX_TARGET@/usr/share/terminfo/x/xterm
+vt100-terminfo=@QNX_TARGET@/usr/share/terminfo/v/vt100
+[type=link] /usr/share/terminfo/x/xterm=/proc/boot/xterm-terminfo
+[type=link] /usr/share/terminfo/v/vt100=/proc/boot/vt100-terminfo
+[perms=+x] htop=@HTOP_BIN@

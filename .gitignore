@@ -1,0 +1,15 @@
+# Build outputs and guest images are evidence to attach or link, not
+# source to commit. Never commit licence or activation data.
+*.o
+*.a
+*.so
+htop
+*.ifs
+*.img
+*.qcow2
+*.log
+*licence*
+*license-key*
+.qnx/
+qemu-proof.rendered.build
+*.mp4
